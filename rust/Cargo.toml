@@ -1,0 +1,21 @@
+[package]
+name = "maimai-queue"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dotenvy = "0.15"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "multipart", "native-tls-alpn"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+strip = true
+
+# On Linux, the secure connection code goes inside the program, so a server needs nothing installed.
+[target.'cfg(target_os = "linux")'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }

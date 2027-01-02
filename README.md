@@ -46,3 +46,34 @@ the channel can press every button. The board moves back to the bottom of the ch
 The moving strip on top is `banner.gif`, drawn by `node make-banner.js` (size and number of notes are at the top of that file).
 Swap the file for another GIF, or delete it for no banner, then restart the
 bot and type `/queue` to post a new board.
+
+## Rust version of the bot
+
+`rust/` holds the same bot written in Rust. It reads the same `.env`, `config.json`, `banner.gif` and saved queue, so
+you can switch between the two. Only ever run one of them at a time.
+
+```
+cd rust
+cargo build --release
+target\release\maimai-queue.exe
+```
+
+After a change, stop the bot and build again. `cargo test` checks the rules. To compare it with the JavaScript version:
+
+```
+cargo build --example replay --bin maimai-queue
+node tests/parity.mjs        # the same random presses in both
+node tests/fake-discord.mjs  # the whole bot against a pretend Discord
+```
+
+`.cargo/config.toml` lets it build without Visual Studio. That also needs `dlltool.exe` on the PATH: run
+`rustup component add llvm-tools` and copy its `llvm-ar.exe` to `%USERPROFILE%\.cargo\bin\dlltool.exe`.
+
+### Running it on an online server
+
+GitHub builds and tests a Linux version after every push that changes the bot, and puts `maimai-queue-server.zip` under
+Releases. Unpack it on the server, set `DISCORD_TOKEN` as a secret environment variable, and start it with:
+
+```
+chmod +x maimai-queue && exec ./maimai-queue
+```
