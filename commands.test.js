@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyState } from './queue.js';
-import { board, loadState, press } from './commands.js';
+import { board, loadState, press, setCabinets } from './commands.js';
 
 const T = 1_000_000;
 const M = 60_000;
@@ -402,4 +402,46 @@ test("two full queues stay inside Discord's limits", () => {
   }
   for (const cab of s.cabs) cab.playing = null;
   assert.ok(rows(s).flat().every((b) => b.custom_id.length <= 100));
+});
+
+const oneQueue = () => {
+  const s = loadState();
+  setCabinets(s, 1, T);
+  return s;
+};
+
+test('with one queue, cabinets and moving are not shown', () => {
+  const s = oneQueue();
+  assert.equal(click(s, 'add:0').reply.data.title, 'Add to the queue');
+  for (const name of ['A', 'B', 'C']) add(s, name);
+  const shown = [board(s, config), ...['remove', 'solo'].map((b) => click(s, b).reply.data)];
+  assert.doesNotMatch(JSON.stringify(shown), /cabinet|"Move"/i);
+  assert.deepEqual(rows(s).flat().map((b) => b.label), ['Start', 'Add', 'Skip', 'Remove', 'Go solo']);
+  for (let n = 0; n < 30; n++) add(s, `P${n}`);
+  assert.match(JSON.stringify(board(s, config)), /and 4 more turns/); // 33 players, 12 turns listed
+});
+
+test('buttons from the time with two cabinets do no harm', () => {
+  const s = oneQueue();
+  add(s, 'A');
+  const before = structuredClone(s);
+  for (const b of ['add:1', 'start:1:x', 'done:1:x', 'skip:1:x', 'fill:1:x', 'move']) assert.match(text(click(s, b)), /just changed|only one queue/);
+  for (const [b, value] of [['pick-move', 'A'], ['pick-skip', 'one:1:A'], ['pick-fill', 'with:1:x:A']]) assert.match(text(click(s, b, T, [value])), /just changed|only one queue/);
+  assert.deepEqual(s, before);
+});
+
+test('going to one queue keeps everyone, and going back to two works', () => {
+  const s = loadState();
+  add(s, 'A');
+  add(s, 'B', 'C', 1);
+  click(s, id(s, 'Start', 1));
+  add(s, 'D', '', 1);
+  setCabinets(s, 1, T);
+  const one = loadState(JSON.parse(JSON.stringify(s))); // still one after a restart
+  assert.equal(one.cabs.length, 1);
+  assert.deepEqual(queue(one), ['A', 'B+C', 'D']);
+  const up = rows(one)[0].find((b) => b.label === 'Start').custom_id;
+  assert.ok(click(one, up).changed);
+  setCabinets(one, 2, T);
+  assert.deepEqual(one.cabs.map((cab) => cab.queue.length), [1, 0]);
 });

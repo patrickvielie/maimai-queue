@@ -1,13 +1,14 @@
 # maimai queue
 
-A Discord bot that runs a live queue for two maimai cabinets. Needs Node.js 22 or newer, nothing to install.
+A Discord bot that runs a live queue for one or two maimai cabinets. Needs Node.js 22 or newer, nothing to install.
 
 The website version, for one cabinet, is in [maimai-queue-website](https://github.com/patrickvielie/maimai-queue-website).
 
 - `npm run bot` starts the bot
 - `npm test` checks the queue rules
 
-Each cabinet has its own queue, and players stay in the one they joined unless someone moves them.
+`/queue` has a choice called `queues`: one queue, or one for each of two cabinets. With two, players stay in the one they
+joined unless someone moves them. Going back to one puts the players of Cabinet 2 at the bottom of the queue.
 Rename the cabinets at the top of `commands.js`. Set the outlet name in `config.json`, then restart.
 The queue is saved in `data/discord.json`, and clears itself after 6 hours without activity.
 
@@ -36,7 +37,7 @@ After that, everything is a button on the board:
 | Remove | Lists everyone in the queue. Tick one or more, then press the red Remove button, or Cancel. A duo partner stays in. |
 | Start, Done | Starts or ends the turn. Done sends the players to the bottom of the list. |
 | Fill spot | Shown when one player is up with an empty side and only pairs are waiting. Pick who joins them, or let the next turn go first. |
-| Move | Moves one waiting player to the bottom of the other cabinet's queue. A duo partner stays. |
+| Move | Only with two cabinets. Moves one waiting player to the bottom of the other cabinet's queue. A duo partner stays. |
 | Skip | Skips the player who is up in that cabinet. With two players up, it asks which one, or both. A duo partner who is not skipped stays up. Skipped players drop back one turn and come up again by themselves. The third skip removes them. |
 | Go solo | Gives a single player their next turn alone. Only while fewer than 3 pairs are waiting. Pick them again to undo it. |
 

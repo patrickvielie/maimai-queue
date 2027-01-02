@@ -427,6 +427,15 @@ async function firstRun() {
   await checkBoard('and goes on without it', ['Jon']);
   check('edits then leave the banner out too', !hasBanner(boards()[0]?.[1].body));
   rules = [];
+  await add('Zed', 1);
+  const again = interact(2, { name: 'queue', options: [{ type: 4, name: 'queues', value: 1 }] });
+  commands.set(again.id, ROOM);
+  tell('INTERACTION_CREATE', again);
+  await until(() => hasBanner(boards()[0]?.[1].body) && boards().length === 1);
+  await checkBoard('/queue tries the banner again', ['Jon']);
+  check('/queue can switch to one queue and keeps everyone', readState()?.cabs.length === 1 && JSON.stringify(readState()).includes('Zed') && !/Cabinet/.test(JSON.stringify(boards())));
+  check('and it is back', hasBanner(boards()[0]?.[1].body) && boards()[0][1].files.length === 1);
+  await sleep(300);
 
   // The connection.
   const next = async (what, act, ms = 5000) => {

@@ -1,7 +1,7 @@
 // Connects the queue to Discord. The board and its buttons are in commands.js.
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { COMMANDS, board, expire, loadState, press } from './commands.js';
+import { COMMANDS, board, expire, loadState, pickedCabinets, press, setCabinets } from './commands.js';
 
 const API = 'https://discord.com/api/v10';
 const GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json';
@@ -145,6 +145,11 @@ function onInteraction(i) {
 function onCommand(i) {
   if (i.data.name !== 'queue') return;
   later(async () => {
+    const cabinets = pickedCabinets(i);
+    if (cabinets) {
+      setCabinets(state, cabinets, Date.now());
+      save();
+    }
     const old = state.board;
     const body = view();
     const reply = await answer(i, { type: 4, data: body }, { upload: true });

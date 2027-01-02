@@ -120,6 +120,13 @@ async function load(saved) {
   await compare({ load: saved }, {});
 }
 
+async function setCabinets(cabinets, now) {
+  count(`${state.cabs.length} to ${cabinets} cabinets`);
+  js.setCabinets(state, cabinets, now);
+  loadedDurations = [loadedDurations[0], loadedDurations[1] ?? []].slice(0, cabinets);
+  await compare({ cabinets, now }, {});
+}
+
 async function expire(now) {
   const busy = state.cabs.map((cab) => Boolean(cab.playing || cab.queue.length));
   js.expire(state, now);
@@ -296,9 +303,9 @@ const MOODS = [
   { add: 0.05, like: ['pick-remove', 'confirm-remove', 'remove', 'start', 'done'] },
   { add: 0.2, like: ['solo', 'pick-solo', 'fill', 'start', 'done'] },
 ];
+let now = 1_700_000_000_000;
 const tried = process.argv[4] === 'no-letters' ? 0 : await letters();
 
-let now = 1_700_000_000_000;
 let mood = MOODS[0];
 let messages = []; // private messages and older boards, newest last
 let popups = [0, 1].map((n) => js.press(js.loadState(null), click(`add:${n}`), now).reply.data);
@@ -311,6 +318,7 @@ for (step = 1; step <= steps; step++) {
     for (now of [wake, wake + 1, wake + upTo(30 * HOUR)]) await expire(now);
   } else if (chance(0.002)) now += 7 * HOUR;
   if (chance(0.006)) await load(chance(0.6) ? null : savedFile(now));
+  if (chance(0.01)) await setCabinets(pick([1, 2]), now);
   if (chance(0.5)) await expire(now);
 
   const board = plain(js.board(state, OUTLET));

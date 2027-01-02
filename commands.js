@@ -1,9 +1,11 @@
 // The board, its buttons, and what they do. No network here, so it is easy to test.
 import * as q from './queue.js';
 
-// Each cabinet has its own queue. Rename them here.
+// With two cabinets, each has its own queue. Rename them here. With one, the name is not shown.
 const CABS = ['Cabinet 1', 'Cabinet 2'];
-const MAX_SHOWN = 6; // turns listed per cabinet; Discord allows 40 blocks on a board
+const MAX_SHOWN = 12; // turns listed on a board, which can hold 40 blocks
+
+const cabName = (state, n) => (state.cabs.length > 1 ? CABS[n] : undefined);
 
 // `saved` may be from before there were two cabinets. That queue becomes the first one.
 export function loadState(saved) {
@@ -11,10 +13,32 @@ export function loadState(saved) {
   const { board = null, ...first } = saved ?? q.emptyState();
   return { cabs: [first, q.emptyState()], board };
 }
+
+// One queue, or one for each of two cabinets.
+export function setCabinets(state, cabinets, now) {
+  while (state.cabs.length < cabinets) state.cabs.push(q.emptyState());
+  // Players of a cabinet that is gone go to the bottom of the first queue.
+  for (const { playing, queue } of state.cabs.splice(cabinets)) {
+    for (const { names, device } of [...(playing?.entries ?? []), ...queue]) {
+      try {
+        q.join(state.cabs[0], { names, device }, now);
+      } catch (err) {
+        if (!(err instanceof q.QueueError)) throw err; // already in that queue, or it is full
+      }
+    }
+  }
+}
 export const expire = (state, now) => state.cabs.map((cab) => q.expire(cab, now)).includes(true);
 
 // The only slash command. Everything else is a button on the board.
-export const COMMANDS = [{ name: 'queue', type: 1, contexts: [0], description: 'Use this channel for the queue and show the board' }];
+export const COMMANDS = [{ name: 'queue', type: 1, contexts: [0], description: 'Use this channel for the queue and show the board',
+  options: [{
+    type: 4, name: 'queues', description: 'One queue, or one for each cabinet. Leave it out to keep it as it is.',
+    choices: [{ name: '1 queue', value: 1 }, { name: '2 queues, one for each cabinet', value: 2 }],
+  }],
+}];
+// The number of queues picked in /queue, if any.
+export const pickedCabinets = (i) => i.data.options?.find((o) => o.name === 'queues')?.value;
 
 const calledTurn = (state) => (state.playing ? [] : (q.groupTurns(state.queue)[0] ?? []));
 const label = (entries) => entries.flatMap((e) => e.names).join(' + ');
@@ -44,8 +68,8 @@ const ALONE_CHOICE = {
   },
 };
 // The choice is left out while the queue is too long for it.
-const addPopup = (cab, n) => ({
-  custom_id: `add:${n}`, title: `Add to ${CABS[n]}`,
+const addPopup = (state, cab, n) => ({
+  custom_id: `add:${n}`, title: `Add to ${cabName(state, n) ?? 'the queue'}`,
   components: [
     field('name', 'Player name', true),
     field('partner', 'Partner name (leave empty if none)', false),
@@ -75,8 +99,8 @@ const cabOf = (state, entry) => state.cabs.findIndex((cab) => cab.queue.includes
 function removeList(state, { said, ticked = [] } = {}) {
   const options = everyone(state).flatMap((e) => e.names.map((name) => {
     const n = cabOf(state, e);
-    const notes = [CABS[n], !state.cabs[n].queue.includes(e) && 'playing now', e.names.length > 1 && `with ${e.names.find((other) => other !== name)}`];
-    return { label: name, value: name, default: ticked.includes(name), description: notes.filter(Boolean).join(', ') };
+    const notes = [cabName(state, n), !state.cabs[n].queue.includes(e) && 'playing now', e.names.length > 1 && `with ${e.names.find((other) => other !== name)}`];
+    return { label: name, value: name, default: ticked.includes(name), description: notes.filter(Boolean).join(', ') || undefined };
   }));
   if (!options.length) return only(said ?? 'Nobody is in the queue.');
   const count = options.filter((o) => o.default).length;
@@ -105,10 +129,17 @@ function find(state, id) {
 function ask(question, pickId, options, placeholder = 'Pick a player') {
   return { reply: { type: NEW_MESSAGE, data: only(question, dropdowns(pickId, placeholder, options)) } };
 }
-const option = (state, e) => ({ label: label([e]), value: e.id, description: CABS[cabOf(state, e)] });
+const option = (state, e) => ({ label: label([e]), value: e.id, description: cabName(state, cabOf(state, e)) });
 const DONE = { changed: true, reply: { type: NO_REPLY } };
 const say = (content) => ({ changed: true, reply: { type: EDIT_MESSAGE, data: only(content) } });
 
+function cabAt(state, n) {
+  if (!state.cabs[n]) throw new q.QueueError('The board just changed. Please try again.');
+  return state.cabs[n];
+}
+function needTwo(state) {
+  if (state.cabs.length < 2) throw new q.QueueError('There is only one queue now.');
+}
 function stillUp(cab, ids) {
   const up = calledTurn(cab);
   if (up.map((e) => e.id).join() !== ids) throw new q.QueueError('The queue just changed. Check who is up and try again.');
@@ -120,7 +151,7 @@ const skipAll = (cab, ids, now) => stillUp(cab, ids).reverse().forEach((e) => q.
 // Buttons under a cabinet. Start, Done, Skip and Fill spot carry who was on screen,
 // so a late press cannot hit the next players.
 const cabActions = {
-  add: (cab, n) => ({ reply: { type: POPUP, data: addPopup(cab, n) } }),
+  add: (cab, n, arg, now, state) => ({ reply: { type: POPUP, data: addPopup(state, cab, n) } }),
   start(cab, n, ids, now) {
     q.start(cab, { ids: ids.split(',') }, now);
     return DONE;
@@ -151,10 +182,11 @@ const cabActions = {
   },
 };
 
-// Everything else works across both cabinets.
+// Everything else works across all cabinets.
 const actions = {
   remove: (state) => ({ reply: { type: NEW_MESSAGE, data: removeList(state) } }),
   move(state) {
+    needTwo(state);
     const options = state.cabs.flatMap((cab, n) => cab.queue.flatMap((e) => e.names.map((name) => {
       const partner = e.names.find((other) => other !== name);
       return { label: name, value: name, description: partner ? `${CABS[n]}, with ${partner}, who stays` : CABS[n] };
@@ -183,6 +215,7 @@ const actions = {
     return { reply: { type: EDIT_MESSAGE, data: removeList(state, { said: 'They were already removed.' }) } };
   },
   'pick-move'(state, { value }, now) {
+    needTwo(state);
     const from = state.cabs.indexOf(holder(state, value));
     if (from < 0) throw new q.QueueError('That player is not waiting in the queue.');
     const to = 1 - from;
@@ -191,14 +224,16 @@ const actions = {
   },
   'pick-skip'(state, { value }, now) {
     const [, who, n, rest] = /^(one|both):(\d):(.+)$/.exec(value);
-    if (who === 'both') skipAll(state.cabs[n], rest, now);
-    else q.skipName(state.cabs[n], rest, now, 0);
+    const cab = cabAt(state, n);
+    if (who === 'both') skipAll(cab, rest, now);
+    else q.skipName(cab, rest, now, 0);
     return { ...DONE, close: true };
   },
   'pick-fill'(state, { value }, now) {
     const [, how, n, id, rest] = /^(with|pass):(\d):([^:]+):(.+)$/.exec(value);
-    if (how === 'pass') q.letPass(state.cabs[n], { id, nextId: rest }, now);
-    else q.fillSpot(state.cabs[n], { id, name: rest }, now);
+    const cab = cabAt(state, n);
+    if (how === 'pass') q.letPass(cab, { id, nextId: rest }, now);
+    else q.fillSpot(cab, { id, name: rest }, now);
     return { ...DONE, close: true };
   },
   'pick-solo'(state, { value }, now) {
@@ -227,9 +262,8 @@ export function press(state, i, now) {
   const [name, n, arg = ''] = i.data.custom_id.split(':');
   try {
     if (Object.hasOwn(cabActions, name)) {
-      const cab = state.cabs[n];
-      if (!cab) throw new q.QueueError('The board just changed. Please try again.');
-      return i.type === 5 ? submitAdd(state, Number(n), i, now) : cabActions[name](cab, Number(n), arg, now);
+      const cab = cabAt(state, n);
+      return i.type === 5 ? submitAdd(state, Number(n), i, now) : cabActions[name](cab, Number(n), arg, now, state);
     }
     if (!Object.hasOwn(actions, name)) return { reply: { type: NO_REPLY } };
     return actions[name](state, { value: i.data.values?.[0], values: i.data.values, message: i.message, customId: i.data.custom_id }, now);
@@ -256,7 +290,7 @@ function cabButtons(cab, n) {
 function sharedButtons(state) {
   const row = [];
   if (everyone(state).length) row.push(button(GREY, 'Remove', 'remove'));
-  if (state.cabs.some((cab) => cab.queue.length)) row.push(button(GREY, 'Move', 'move'));
+  if (state.cabs.length > 1 && state.cabs.some((cab) => cab.queue.length)) row.push(button(GREY, 'Move', 'move'));
   if (state.cabs.some((cab) => soloChoices(cab).length)) row.push(button(GREY, 'Go solo', 'solo'));
   return row.length ? [LINE, buttonRow(row)] : [];
 }
@@ -266,24 +300,25 @@ const CARD = 32768;
 const text = (content) => ({ type: 10, content });
 const LINE = { type: 14, divider: true, spacing: 2 };
 
-function section(cab, n) {
+function section(cab, n, cabs) {
   const { playing } = cab;
   const turns = q.groupTurns(cab.queue);
   const called = playing ? null : turns[0];
   const waiting = playing ? turns : turns.slice(1);
   const names = (entries) => entries.map((e) => escape(label([e])) + (e.alone ? ' (solo)' : '')).join(' + ');
-  const title = `### ${escape(CABS[n])}`;
+  const title = cabs.length > 1 ? `### ${escape(CABS[n])}\n` : '';
+  const shown = MAX_SHOWN / cabs.length;
   const parts = [];
 
-  if (playing) parts.push(text(`${title}\n-# NOW PLAYING\n## ${names(playing.entries)}\nPress **Done** when you finish.`));
-  else if (called) parts.push(text(`${title}\n-# UP NOW\n## ${names(called)}\n${q.openSpot(cab) ? 'Press **Start** to play alone, or **Fill spot** to choose who joins or goes first.' : 'Press **Start** when you begin.'}`));
-  else parts.push(text(`${title}\nFree right now. Press **Add** to play.`));
+  if (playing) parts.push(text(`${title}-# NOW PLAYING\n## ${names(playing.entries)}\nPress **Done** when you finish.`));
+  else if (called) parts.push(text(`${title}-# UP NOW\n## ${names(called)}\n${q.openSpot(cab) ? 'Press **Start** to play alone, or **Fill spot** to choose who joins or goes first.' : 'Press **Start** when you begin.'}`));
+  else parts.push(text(`${title}Free right now. Press **Add** to play.`));
 
   if (waiting.length) {
     parts.push(text('-# UP NEXT'));
     // One block per turn, so Discord leaves space between them.
-    waiting.slice(0, MAX_SHOWN).forEach((t, i) => parts.push(text(`**${i + 1}.**  **${names(t)}**`)));
-    if (waiting.length > MAX_SHOWN) parts.push(text(`-# and ${waiting.length - MAX_SHOWN} more turns`));
+    waiting.slice(0, shown).forEach((t, i) => parts.push(text(`**${i + 1}.**  **${names(t)}**`)));
+    if (waiting.length > shown) parts.push(text(`-# and ${waiting.length - shown} more turns`));
   }
   return [LINE, ...parts, cabButtons(cab, n)];
 }

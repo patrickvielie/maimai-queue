@@ -75,7 +75,8 @@ struct Bot {
     state: RefCell<State>,
     sticking: Cell<bool>,
     jobs: UnboundedSender<Job>,
-    /// The moving strip on top of the board.
+    /// The moving strip on top of the board. `banner` is empty while the channel does not allow files.
+    banner_file: Option<Rc<Vec<u8>>>,
     banner: RefCell<Option<Rc<Vec<u8>>>>,
     /// The board as last sent, to skip edits that change nothing. Empty if that is not certain.
     shown: RefCell<String>,
@@ -353,7 +354,13 @@ impl Updater {
     }
 
     async fn command(&self, i: &Value) -> Result {
+        if let Some(cabinets) = commands::picked_cabinets(i) {
+            commands::set_cabinets(&mut self.bot.state.borrow_mut(), cabinets, now());
+            self.bot.save();
+        }
         let old = self.bot.board();
+        // This may be another channel, or the permission was fixed, so try the banner again.
+        *self.bot.banner.borrow_mut() = self.bot.banner_file.clone();
         let body = self.bot.view();
         let banner = self.bot.banner();
         let sending = self.bot.begin();
@@ -536,6 +543,7 @@ async fn run() {
         .build()
         .unwrap_or_else(|err| stop(format!("Could not start: {err}")));
 
+    let banner_file = fs::read(folder.join("banner.gif")).ok().map(Rc::new);
     let (jobs, line) = mpsc::unbounded_channel();
     let bot = Rc::new(Bot {
         http,
@@ -546,7 +554,8 @@ async fn run() {
         state_file,
         sticking: Cell::new(false),
         jobs,
-        banner: RefCell::new(fs::read(folder.join("banner.gif")).ok().map(Rc::new)),
+        banner: RefCell::new(banner_file.clone()),
+        banner_file,
         shown: RefCell::default(),
         sent: Cell::new(0),
         sending: Cell::new(0),

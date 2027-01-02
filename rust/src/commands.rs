@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-/// Each cabinet has its own queue. Rename them here.
+/// With two cabinets, each has its own queue. Rename them here. With one, the name is not shown.
 const CABS: [&str; 2] = ["Cabinet 1", "Cabinet 2"];
-/// Turns listed per cabinet; Discord allows 40 blocks on a board.
-const MAX_SHOWN: usize = 6;
+/// Turns listed on a board, which can hold 40 blocks.
+const MAX_SHOWN: usize = 12;
 
 /// The message the board is in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,11 +17,22 @@ pub struct BoardMessage {
 }
 
 /// Everything the bot remembers. Saved as JSON in the same shape as the JavaScript version.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
-    pub cabs: [Cab; 2],
+    /// One or two cabinets.
+    pub cabs: Vec<Cab>,
     #[serde(default)]
     pub board: Option<BoardMessage>,
+}
+
+impl State {
+    pub fn new(cabinets: usize) -> Self {
+        Self { cabs: vec![Cab::default(); cabinets], board: None }
+    }
+
+    fn cab_name(&self, n: usize) -> Option<&'static str> {
+        (self.cabs.len() > 1).then_some(CABS[n])
+    }
 }
 
 /// What to do after a press.
@@ -52,32 +63,68 @@ impl From<QueueError> for Problem {
 
 type Result<T> = std::result::Result<T, Problem>;
 
+const BOARD_CHANGED: &str = "The board just changed. Please try again.";
+const ONE_QUEUE: &str = "There is only one queue now.";
+
 fn refuse<T>(text: impl Into<String>) -> Result<T> {
     Err(QueueError(text.into()).into())
 }
 
 /// The slash commands to register. Everything else is a button on the board.
 pub fn slash_commands() -> Value {
-    json!([{ "name": "queue", "type": 1, "contexts": [0], "description": "Use this channel for the queue and show the board" }])
+    json!([{
+        "name": "queue", "type": 1, "contexts": [0], "description": "Use this channel for the queue and show the board",
+        "options": [{
+            "type": 4, "name": "queues", "description": "One queue, or one for each cabinet. Leave it out to keep it as it is.",
+            "choices": [{ "name": "1 queue", "value": 1 }, { "name": "2 queues, one for each cabinet", "value": 2 }],
+        }],
+    }])
+}
+
+/// The number of queues picked in /queue, if any.
+pub fn picked_cabinets(interaction: &Value) -> Option<usize> {
+    let options = interaction["data"]["options"].as_array()?;
+    let picked = options.iter().find(|o| o["name"] == "queues")?["value"].as_u64()?;
+    (1..=CABS.len()).find(|&n| n as u64 == picked)
 }
 
 /// `saved` may be missing, or from before there were two cabinets.
 /// That queue becomes the first one.
 pub fn load_state(saved: Option<Value>) -> serde_json::Result<State> {
     let Some(saved) = saved.filter(|s| !s.is_null()) else {
-        return Ok(State::default());
+        return Ok(State::new(2));
     };
-    if !saved["cabs"].is_null() {
-        return serde_json::from_value(saved);
+    if saved["cabs"].is_null() {
+        let board = Option::deserialize(&saved["board"])?;
+        return Ok(State { cabs: vec![serde_json::from_value(saved)?, Cab::default()], board });
     }
-    let board = Option::deserialize(&saved["board"])?;
-    let first = serde_json::from_value(saved)?;
-    Ok(State { cabs: [first, Cab::default()], board })
+    let state: State = serde_json::from_value(saved)?;
+    if !(1..=CABS.len()).contains(&state.cabs.len()) {
+        return Err(serde::de::Error::custom("there must be one or two cabinets in it"));
+    }
+    Ok(state)
+}
+
+/// One queue, or one for each of two cabinets.
+pub fn set_cabinets(state: &mut State, cabinets: usize, now: i64) {
+    let gone = state.cabs.split_off(cabinets.min(state.cabs.len()));
+    state.cabs.resize(cabinets, Cab::default());
+    // Players of a cabinet that is gone go to the bottom of the first queue.
+    for cab in gone {
+        for e in cab.playing.into_iter().flat_map(|turn| turn.entries).chain(cab.queue) {
+            // Fails if the name is already in that queue, or if it is full.
+            let _ = queue::join(&mut state.cabs[0], &e.names, &e.device, false, now);
+        }
+    }
 }
 
 /// True if a cabinet was cleared.
 pub fn expire(state: &mut State, now: i64) -> bool {
-    state.cabs.each_mut().map(|cab| queue::expire(cab, now)).contains(&true)
+    let mut cleared = false;
+    for cab in &mut state.cabs {
+        cleared |= queue::expire(cab, now);
+    }
+    cleared
 }
 
 fn called_turn(cab: &Cab) -> Vec<&Entry> {
@@ -166,13 +213,13 @@ fn field(id: &str, text: &str, required: bool) -> Value {
     })
 }
 
-fn add_popup(cab: &Cab, n: usize) -> Value {
+fn add_popup(state: &State, n: usize) -> Value {
     let mut fields = vec![
         field("name", "Player name", true),
         field("partner", "Partner name (leave empty if none)", false),
     ];
     // The choice is left out while the queue is too long for it.
-    if queue::solo_allowed(cab) {
+    if queue::solo_allowed(&state.cabs[n]) {
         fields.push(json!({
             "type": 18, "label": "Play alone or share?",
             "component": {
@@ -184,7 +231,7 @@ fn add_popup(cab: &Cab, n: usize) -> Value {
             },
         }));
     }
-    json!({ "custom_id": format!("add:{n}"), "title": format!("Add to {}", CABS[n]), "components": fields })
+    json!({ "custom_id": format!("add:{n}"), "title": format!("Add to {}", state.cab_name(n).unwrap_or("the queue")), "components": fields })
 }
 
 /// A dropdown holds 25 options and a message holds 5 rows, the last one for buttons.
@@ -239,16 +286,18 @@ fn remove_list(state: &State, ticked: &[&str], said: Option<&str>) -> Value {
     let mut options = vec![];
     for (n, playing, e) in everyone(state) {
         for name in &e.names {
-            let mut notes = CABS[n].to_string();
+            let mut notes: Vec<_> = state.cab_name(n).map(String::from).into_iter().collect();
             if playing {
-                notes += ", playing now";
+                notes.push("playing now".to_string());
             }
             if let Some(partner) = partner_of(e, name) {
-                notes += &format!(", with {partner}");
+                notes.push(format!("with {partner}"));
             }
             let is_ticked = ticked.contains(&name.as_str());
             count += usize::from(is_ticked);
-            options.push(json!({ "label": name, "value": name, "default": is_ticked, "description": notes }));
+            let mut option = option(name, name.clone(), (!notes.is_empty()).then(|| notes.join(", ")));
+            option["default"] = json!(is_ticked);
+            options.push(option);
         }
     }
     if options.is_empty() {
@@ -305,11 +354,15 @@ fn skip_all(cab: &mut Cab, on_screen: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
+/// Buttons carry the cabinet as one digit.
 fn cab_index(n: &str) -> Option<usize> {
-    match n {
-        "0" => Some(0),
-        "1" => Some(1),
-        _ => None,
+    if n.len() == 1 { n.parse().ok() } else { None }
+}
+
+fn cab_at<'a>(state: &'a mut State, n: &str) -> Result<&'a mut Cab> {
+    match state.cabs.get_mut(cab_index(n).ok_or(Malformed)?) {
+        Some(cab) => Ok(cab),
+        None => refuse(BOARD_CHANGED),
     }
 }
 
@@ -317,7 +370,6 @@ fn cab_index(n: &str) -> Option<usize> {
 /// so a late press cannot hit the next players.
 fn cab_action(cab: &mut Cab, n: usize, name: &str, arg: &str, now: i64) -> Result<Pressed> {
     match name {
-        "add" => return Ok(reply(POPUP, add_popup(cab, n))),
         "start" => queue::start(cab, &arg.split(',').collect::<Vec<_>>(), now)?,
         "done" => queue::done(cab, arg, now)?,
         "skip" => {
@@ -358,6 +410,9 @@ fn ask_fill(cab: &Cab, n: usize, id: &str) -> Result<Pressed> {
 }
 
 fn ask_move(state: &State) -> Result<Pressed> {
+    if state.cabs.len() < 2 {
+        return refuse(ONE_QUEUE);
+    }
     let mut options = vec![];
     for (n, _, e) in everyone(state).filter(|(_, playing, _)| !playing) {
         for name in &e.names {
@@ -377,11 +432,14 @@ fn ask_move(state: &State) -> Result<Pressed> {
 
 fn ask_solo(state: &State) -> Result<Pressed> {
     let mut options = vec![];
-    for (cab, cab_name) in state.cabs.iter().zip(CABS) {
+    for (n, cab) in state.cabs.iter().enumerate() {
         for e in solo_choices(cab) {
-            let (want, note) =
-                if e.alone { ("off", "Going solo. Pick to allow a partner again") } else { ("on", cab_name) };
-            options.push(option(&label([e]), format!("{want}:{}", e.id), Some(note.to_string())));
+            let (want, note) = if e.alone {
+                ("off", Some("Going solo. Pick to allow a partner again"))
+            } else {
+                ("on", state.cab_name(n))
+            };
+            options.push(option(&label([e]), format!("{want}:{}", e.id), note.map(String::from)));
         }
     }
     if options.is_empty() {
@@ -406,10 +464,11 @@ fn confirm_remove(state: &mut State, message: &Value, now: i64) -> Result<Presse
 }
 
 fn pick_move(state: &mut State, name: &str, now: i64) -> Result<Pressed> {
-    let Some(from) = holder(state, name) else {
+    let from = holder(state, name);
+    let [first, second] = &mut state.cabs[..] else { return refuse(ONE_QUEUE) };
+    let Some(from) = from else {
         return refuse("That player is not waiting in the queue.");
     };
-    let [first, second] = &mut state.cabs;
     let (from_cab, to_cab) = if from == 0 { (first, second) } else { (second, first) };
     queue::move_name(from_cab, to_cab, name, now)?;
     Ok(say(format!("{} moved to the bottom of {}.", escape(name), CABS[1 - from])))
@@ -419,7 +478,7 @@ fn pick_move(state: &mut State, name: &str, now: i64) -> Result<Pressed> {
 fn pick_skip(state: &mut State, value: &str, now: i64) -> Result<Pressed> {
     let (who, rest) = value.split_once(':').ok_or(Malformed)?;
     let (n, rest) = rest.split_once(':').filter(|(_, rest)| !rest.is_empty()).ok_or(Malformed)?;
-    let cab = &mut state.cabs[cab_index(n).ok_or(Malformed)?];
+    let cab = cab_at(state, n)?;
     match who {
         "one" => queue::skip_name(cab, rest, now)?,
         "both" => skip_all(cab, rest, now)?,
@@ -435,7 +494,7 @@ fn pick_fill(state: &mut State, value: &str, now: i64) -> Result<Pressed> {
     if id.is_empty() || rest.is_empty() {
         return Err(Malformed);
     }
-    let cab = &mut state.cabs[cab_index(n).ok_or(Malformed)?];
+    let cab = cab_at(state, n)?;
     match how {
         "with" => queue::fill_spot(cab, id, rest, now)?,
         "pass" => queue::let_pass(cab, id, rest, now)?,
@@ -497,15 +556,18 @@ fn act(state: &mut State, i: &Value, custom_id: &str, now: i64) -> Result<Presse
     let value = || data["values"][0].as_str().ok_or(Malformed);
     match name {
         "add" | "start" | "done" | "skip" | "fill" => {
-            let Some(n) = cab_index(n) else {
-                return refuse("The board just changed. Please try again.");
+            let Some(n) = cab_index(n).filter(|&n| n < state.cabs.len()) else {
+                return refuse(BOARD_CHANGED);
             };
             if i["type"] == 5 {
                 return submit_add(state, n, i, now);
             }
+            if name == "add" {
+                return Ok(reply(POPUP, add_popup(state, n)));
+            }
             cab_action(&mut state.cabs[n], n, name, arg, now)
         }
-        // Everything else works across both cabinets.
+        // Everything else works across all cabinets.
         "remove" => Ok(reply(NEW_MESSAGE, remove_list(state, &[], None))),
         "move" => ask_move(state),
         "solo" => ask_solo(state),
@@ -564,7 +626,7 @@ fn shared_buttons(state: &State) -> Vec<Value> {
     if everyone(state).next().is_some() {
         row.push(button(GREY, "Remove", "remove"));
     }
-    if state.cabs.iter().any(|cab| !cab.queue.is_empty()) {
+    if state.cabs.len() > 1 && state.cabs.iter().any(|cab| !cab.queue.is_empty()) {
         row.push(button(GREY, "Move", "move"));
     }
     if state.cabs.iter().any(|cab| solo_choices(cab).next().is_some()) {
@@ -583,19 +645,21 @@ fn line() -> Value {
     json!({ "type": 14, "divider": true, "spacing": 2 })
 }
 
-fn section(cab: &Cab, n: usize) -> Vec<Value> {
+fn section(state: &State, n: usize) -> Vec<Value> {
     fn names<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> String {
         let name = |e: &Entry| escape(&label([e])) + if e.alone { " (solo)" } else { "" };
         entries.into_iter().map(name).collect::<Vec<_>>().join(" + ")
     }
-    let title = format!("### {}", escape(CABS[n]));
+    let cab = &state.cabs[n];
+    let title = state.cab_name(n).map(|name| format!("### {}\n", escape(name))).unwrap_or_default();
+    let shown = MAX_SHOWN / state.cabs.len();
     let mut waiting = turns(cab);
     let mut parts = vec![line()];
 
     parts.push(text(if let Some(turn) = &cab.playing {
-        format!("{title}\n-# NOW PLAYING\n## {}\nPress **Done** when you finish.", names(&turn.entries))
+        format!("{title}-# NOW PLAYING\n## {}\nPress **Done** when you finish.", names(&turn.entries))
     } else if waiting.is_empty() {
-        format!("{title}\nFree right now. Press **Add** to play.")
+        format!("{title}Free right now. Press **Add** to play.")
     } else {
         let called = names(waiting.remove(0));
         let hint = if queue::open_spot(cab).is_some() {
@@ -603,14 +667,14 @@ fn section(cab: &Cab, n: usize) -> Vec<Value> {
         } else {
             "Press **Start** when you begin."
         };
-        format!("{title}\n-# UP NOW\n## {called}\n{hint}")
+        format!("{title}-# UP NOW\n## {called}\n{hint}")
     }));
 
     if !waiting.is_empty() {
-        let more = waiting.len().saturating_sub(MAX_SHOWN);
+        let more = waiting.len().saturating_sub(shown);
         parts.push(text("-# UP NEXT".to_string()));
         // One block per turn, so Discord leaves space between them.
-        for (i, turn) in waiting.into_iter().take(MAX_SHOWN).enumerate() {
+        for (i, turn) in waiting.into_iter().take(shown).enumerate() {
             parts.push(text(format!("**{}.**  **{}**", i + 1, names(turn))));
         }
         if more > 0 {
@@ -624,7 +688,7 @@ fn section(cab: &Cab, n: usize) -> Vec<Value> {
 /// The board as a message body: `{ "flags": .., "components": [..] }`.
 pub fn board(state: &State, outlet: &str) -> Value {
     let mut parts = vec![text(format!("### maimai queue\n-# {}", escape(outlet)))];
-    parts.extend(state.cabs.iter().enumerate().flat_map(|(n, cab)| section(cab, n)));
+    parts.extend((0..state.cabs.len()).flat_map(|n| section(state, n)));
     parts.extend(shared_buttons(state));
     json!({ "flags": CARD, "components": [{ "type": 17, "accent_color": 0xd8246f, "components": parts }] })
 }
@@ -764,7 +828,7 @@ mod tests {
 
     #[test]
     fn one_account_adds_many_players_solo_or_as_a_pair() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         assert_eq!(click(s, "add:0").reply["type"], 9);
         assert!(add(s, "sirrah").changed);
         assert!(add_duo(s, "Kai Tan", " asdasd ").changed);
@@ -776,7 +840,7 @@ mod tests {
 
     #[test]
     fn the_board_only_shows_buttons_that_do_something() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         assert_eq!(labels(s, 0), ["Add"]);
         add(s, "A");
         assert_eq!(labels(s, 0), ["Start", "Add", "Skip", "Remove", "Move", "Go solo"]);
@@ -786,7 +850,7 @@ mod tests {
 
     #[test]
     fn start_and_done_and_late_presses_change_nothing() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_duo(s, "A", "B");
         add_duo(s, "C", "D");
         let start = id(s, "Start");
@@ -802,7 +866,7 @@ mod tests {
 
     #[test]
     fn remove_lists_everyone_and_a_partner_stays_in() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_duo(s, "A", "B");
         add(s, "C");
         push(s, "Start");
@@ -828,7 +892,7 @@ mod tests {
 
     #[test]
     fn skip_acts_at_once_for_one_player() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_alone(s, "A", "");
         add_duo(s, "B", "C");
         let skip = id(s, "Skip");
@@ -839,7 +903,7 @@ mod tests {
 
     #[test]
     fn skip_asks_who_when_two_singles_are_up() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         // A name may contain a colon.
         for name in ["A", "B:1", "C", "D"] {
             add(s, name);
@@ -863,7 +927,7 @@ mod tests {
 
     #[test]
     fn skipping_one_of_a_duo_keeps_the_partner_up_in_either_cabinet() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_to(s, 1, "A", "B");
         add_to(s, 1, "C", "");
         add(s, "Z"); // the other cabinet is left alone
@@ -876,7 +940,7 @@ mod tests {
 
     #[test]
     fn skipping_both_singles_with_a_duo_between_them_gives_the_duo_the_turn() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add(s, "A");
         add_duo(s, "X", "Y");
         add(s, "B"); // A + B are up, X + Y are next
@@ -896,7 +960,7 @@ mod tests {
     }
     /// A was skipped, B is up, and only pairs wait.
     fn pairs_next() -> State {
-        let mut s = State::default();
+        let mut s = State::new(2);
         add_duo(&mut s, "A", "B");
         add_duo(&mut s, "X", "Y");
         add_duo(&mut s, "P", "Q");
@@ -944,7 +1008,7 @@ mod tests {
 
     #[test]
     fn fill_spot_only_shows_for_one_player_with_an_empty_side_and_others_waiting() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add(s, "A");
         assert!(!has(s, "Fill spot")); // nobody else
         add_duo(s, "X", "Y");
@@ -952,15 +1016,15 @@ mod tests {
         assert!(board(s, "Test").to_string().contains("to play alone, or"));
         add(s, "B");
         assert!(!has(s, "Fill spot")); // A and B share
-        let t = &mut State::default();
+        let t = &mut State::new(2);
         add_alone(t, "A", "");
         add_duo(t, "X", "Y");
         assert!(!has(t, "Fill spot")); // A asked to play alone
-        let u = &mut State::default();
+        let u = &mut State::new(2);
         add_duo(u, "X", "Y");
         add_duo(u, "P", "Q");
         assert!(!has(u, "Fill spot")); // no empty side
-        let v = &mut State::default();
+        let v = &mut State::new(2);
         add(v, "A");
         add_alone(v, "Z", ""); // wants no partner, but can still go first
         assert_eq!(strings(&options(&push(v, "Fill spot")), "label"), ["Let Z go first"]);
@@ -970,7 +1034,7 @@ mod tests {
 
     #[test]
     fn the_third_skip_removes_them() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add(s, "A");
         add(s, "B");
         for _ in 0..3 {
@@ -981,7 +1045,7 @@ mod tests {
 
     #[test]
     fn remove_several_at_once_only_after_confirming() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_duo(s, "A", "B");
         add_duo(s, "C", "D");
         add(s, "E");
@@ -1005,7 +1069,7 @@ mod tests {
 
     #[test]
     fn ticks_in_a_long_queue_survive_across_dropdowns() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         for n in 10..40 {
             add(s, &format!("P{n}"));
         }
@@ -1019,7 +1083,7 @@ mod tests {
 
     #[test]
     fn remove_can_be_cancelled() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add(s, "A");
         let cancel = closer(&click(s, "remove"));
         assert_eq!(cancel["label"], "Cancel");
@@ -1030,7 +1094,7 @@ mod tests {
 
     #[test]
     fn going_solo_only_while_fewer_than_3_pairs_wait_for_one_turn_and_it_can_be_undone() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         let choice = |s: &mut State, name| value_of(&click(s, "solo"), name);
         for name in ["A", "B", "C"] {
             add(s, name); // A+B, C
@@ -1056,7 +1120,7 @@ mod tests {
 
     #[test]
     fn choosing_to_play_alone_in_the_add_popup() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         let fields = |s: &mut State| list(&click(s, "add:0").reply["data"]["components"]).len();
         add(s, "nite");
         assert_eq!(fields(s), 3);
@@ -1078,7 +1142,7 @@ mod tests {
 
     #[test]
     fn no_go_solo_button_for_duos_or_a_busy_queue() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_duo(s, "A", "B");
         assert!(!has(s, "Go solo"));
         add_duo(s, "C", "D");
@@ -1089,7 +1153,7 @@ mod tests {
 
     #[test]
     fn two_cabinets_keep_separate_queues_and_nobody_is_in_both() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_duo(s, "A", "B");
         add_to(s, 1, "C", "");
         add(s, "D");
@@ -1110,7 +1174,7 @@ mod tests {
 
     #[test]
     fn move_takes_one_person_to_the_bottom_of_the_other_queue_and_a_partner_stays() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add_duo(s, "A", "B");
         add_alone(s, "C", "");
         add_to(s, 1, "D", "");
@@ -1152,13 +1216,13 @@ mod tests {
 
     #[test]
     fn nothing_saved_gives_an_empty_state() {
-        assert_eq!(load_state(None).unwrap(), State::default());
-        assert_eq!(load_state(Some(Value::Null)).unwrap(), State::default());
+        assert_eq!(load_state(None).unwrap(), State::new(2));
+        assert_eq!(load_state(Some(Value::Null)).unwrap(), State::new(2));
     }
 
     #[test]
     fn presses_our_buttons_never_send_do_nothing() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         add(s, "A");
         let before = s.clone();
         let fields = json!([{ "component": { "custom_id": "name", "value": "B" } }]);
@@ -1173,16 +1237,19 @@ mod tests {
         for id in ["", "nope", "confirm-remove"].into_iter().chain(picks) {
             presses.push(json!({ "type": 3, "data": { "custom_id": id } }));
         }
-        for value in ["", "one", "one:0", "one:0:", "one:2:A", "two:0:A", "both:9:x"] {
+        for value in ["", "one", "one:0", "one:0:", "two:0:A"] {
             presses.push(json!({ "type": 3, "data": { "custom_id": "pick-skip:0", "values": [value] } }));
         }
-        for value in ["with:0:x", "with:0::A", "with:7:x:A", "swap:0:x:A"] {
+        for value in ["with:0:x", "with:0::A", "swap:0:x:A"] {
             presses.push(json!({ "type": 3, "data": { "custom_id": "pick-fill:0", "values": [value] } }));
         }
         for i in presses {
             assert_eq!(press(s, &i, T), no_reply(), "{i}");
         }
         says(&click(s, "skip:2:x"), "The board just changed");
+        for (id, value) in [("pick-skip", "one:2:A"), ("pick-skip", "both:9:x"), ("pick-fill", "with:7:x:A")] {
+            says(&pick(s, id, value), "The board just changed");
+        }
         assert_eq!(*s, before);
     }
 
@@ -1192,7 +1259,7 @@ mod tests {
 
     #[test]
     fn the_busiest_board_with_fill_spot_stays_inside_40_blocks() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         for n in 0..2 {
             add_to(s, n, &format!("A{n}"), "");
             for i in 10..59 {
@@ -1212,7 +1279,7 @@ mod tests {
 
     #[test]
     fn two_full_queues_stay_inside_discords_limits() {
-        let s = &mut State::default();
+        let s = &mut State::new(2);
         for n in 0..2 {
             for i in 10..61 {
                 let (stars, lines) = ("*".repeat(13), "_".repeat(13));
@@ -1238,5 +1305,53 @@ mod tests {
             cab.playing = None;
         }
         assert!(strings(&rows(s).concat(), "custom_id").iter().all(|id| id.len() <= 100));
+    }
+
+    #[test]
+    fn one_queue_hides_cabinets_and_moving() {
+        let s = &mut State::new(1);
+        assert_eq!(click(s, "add:0").reply["data"]["title"], "Add to the queue");
+        for name in ["A", "B", "C"] {
+            add(s, name);
+        }
+        let shown = format!("{}{}{}", card(s), click(s, "remove").reply, click(s, "solo").reply);
+        assert!(!shown.to_lowercase().contains("cabinet") && !shown.contains("Move"), "{shown}");
+        let labels: Vec<_> = rows(s).concat().iter().map(|b| b["label"].clone()).collect();
+        assert_eq!(labels, ["Start", "Add", "Skip", "Remove", "Go solo"]);
+        for n in 0..30 {
+            add(s, &format!("P{n}"));
+        }
+        assert!(card(s).to_string().contains("and 4 more turns")); // 33 players, 12 turns listed
+    }
+
+    #[test]
+    fn buttons_from_two_cabinets_do_no_harm() {
+        let s = &mut State::new(1);
+        add(s, "A");
+        let before = s.clone();
+        for id in ["add:1", "start:1:x", "done:1:x", "skip:1:x", "fill:1:x", "move"] {
+            assert!(!click(s, id).changed);
+        }
+        for (id, value) in [("pick-move", "A"), ("pick-skip", "one:1:A"), ("pick-fill", "with:1:x:A")] {
+            assert!(!pick(s, id, value).changed);
+        }
+        assert_eq!(*s, before);
+    }
+
+    #[test]
+    fn one_queue_keeps_everyone() {
+        let s = &mut State::new(2);
+        add(s, "A");
+        add_to(s, 1, "B", "C");
+        let up = format!("start:1:{}", s.cabs[1].queue[0].id);
+        assert!(click(s, &up).changed);
+        add_to(s, 1, "D", "");
+        set_cabinets(s, 1, T);
+        let mut one = load_state(Some(json!(s))).unwrap(); // still one after a restart
+        let names: Vec<_> = one.cabs[0].queue.iter().map(|e| e.names.join("+")).collect();
+        assert_eq!((one.cabs.len(), names), (1, vec!["A".to_string(), "B+C".to_string(), "D".to_string()]));
+        set_cabinets(&mut one, 2, T);
+        assert_eq!((one.cabs.len(), &one.cabs[1]), (2, &Cab::default()));
+        assert!(load_state(Some(json!({ "cabs": [] }))).is_err());
     }
 }
