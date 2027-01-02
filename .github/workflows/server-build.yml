@@ -1,0 +1,45 @@
+# Makes the Linux program for an online server, tests it, and puts it under Releases.
+name: Server build
+on:
+  push:
+    branches: [main, rust-bot]
+    paths: ['rust/**', 'config.json', 'banner.gif', '.github/workflows/server-build.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-musl # needs nothing installed on the server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add $TARGET
+      - name: Build and test
+        working-directory: rust
+        run: |
+          cargo test --locked --target $TARGET
+          cargo build --locked --release --target $TARGET --bin maimai-queue --example replay
+          REPLAY=$PWD/target/$TARGET/release/examples/replay node tests/parity.mjs 1 30000
+          BOT=$PWD/target/$TARGET/release/maimai-queue node tests/fake-discord.mjs
+      - name: Pack
+        run: |
+          mkdir pack
+          cp rust/target/$TARGET/release/maimai-queue config.json banner.gif pack/
+          cd pack && zip ../maimai-queue-server.zip *
+      - name: Reach the real Discord from a clean Debian
+        run: |
+          # With a made-up token, Discord refusing it proves that the secure connection works.
+          docker run --rm -e DISCORD_TOKEN=not-a-real-token -v $PWD/pack:/home/container -w /home/container buildpack-deps:stable \
+            timeout 60 ./maimai-queue 2>&1 | tee out.txt || true
+          grep -q 'did not accept the token' out.txt
+      - name: Put it under Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete server-build --cleanup-tag --yes || true
+          gh release create server-build maimai-queue-server.zip --prerelease --target $GITHUB_SHA --title 'Server build' --notes 'The bot for a Linux server. Needs DISCORD_TOKEN as an environment variable.'
